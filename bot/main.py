@@ -30,7 +30,9 @@ IGNORED_TITLES = {
     "/start",
 }
 
-# Временное хранилище состояния: vk_id -> (wishlist_id, wishlist_title)
+# Пользователи, ожидающие ввода названия нового вишлиста: vk_id
+pending_wishlist_title: set[int] = set()
+# Временное хранилище состояния добавления подарка: vk_id -> (wishlist_id, wishlist_title)
 pending_gift_target: dict[int, tuple[int, str]] = {}
 # Последний открытый список пользователя: vk_id -> (wishlist_id, wishlist_title)
 active_wishlist: dict[int, tuple[int, str]] = {}
@@ -39,6 +41,11 @@ bot = Bot(token=TOKEN)
 
 engine, session_factory = create_engine_and_sessionmaker(DATABASE_URL)
 register_database_middleware(bot, session_factory)
+
+
+def _clear_user_states(vk_id: int) -> None:
+    pending_wishlist_title.discard(vk_id)
+    pending_gift_target.pop(vk_id, None)
 
 
 def _parse_gift_input(raw_text: str) -> tuple[str, float | None, str | None, str | None]:
@@ -128,10 +135,42 @@ async def _get_deeplink(wishlist_id: int) -> str:
     return f"https://vk.me/{group_domain}?ref=list_{wishlist_id}"
 
 
+async def _handle_deeplink_ref(message: Message, service: WishlistService, db_session) -> bool:
+    """Проверяет message.ref вида 'list_<id>' и открывает нужный вишлист."""
+    ref = (getattr(message, "ref", None) or "").strip()
+    if not ref.startswith("list_"):
+        return False
+
+    raw_id = ref.removeprefix("list_")
+    if not raw_id.isdigit():
+        return False
+
+    wishlist_id = int(raw_id)
+    vk_id = message.from_id
+
+    user_info = await message.get_user()
+    full_name = (
+        f"{user_info.first_name} {user_info.last_name}"
+        if user_info
+        else "Пользователь"
+    )
+    username = user_info.screen_name if user_info else None
+    await service.register_user(vk_id=vk_id, username=username, full_name=full_name)
+    await db_session.commit()
+
+    body = await _render_wishlist_message(service, wishlist_id, vk_id)
+    await message.answer(body, keyboard=get_main_keyboard())
+    return True
+
+
 @bot.on.message(TextRule(["начать", "начни", "/start"], ignore_case=True))
 async def cmd_start(message: Message, db_session):
     vk_id = message.from_id
-    pending_gift_target.pop(vk_id, None)
+    _clear_user_states(vk_id)
+
+    service = WishlistService(db_session)
+    if await _handle_deeplink_ref(message, service, db_session):
+        return
 
     user_info = await message.get_user()
     full_name = (
@@ -141,7 +180,6 @@ async def cmd_start(message: Message, db_session):
     )
     username = user_info.screen_name if user_info else None
 
-    service = WishlistService(db_session)
     user = await service.register_user(
         vk_id=vk_id, username=username, full_name=full_name
     )
@@ -160,7 +198,7 @@ async def cmd_start(message: Message, db_session):
 @bot.on.message(TextRule(["📋 Мои списки", "мои списки"], ignore_case=True))
 async def show_my_lists(message: Message, db_session):
     vk_id = message.from_id
-    pending_gift_target.pop(vk_id, None)
+    _clear_user_states(vk_id)
 
     service = WishlistService(db_session)
     wishlists = await service.get_own_wishlists(vk_id)
@@ -180,7 +218,9 @@ async def show_my_lists(message: Message, db_session):
 
 @bot.on.message(TextRule(["➕ Создать список", "создать список"], ignore_case=True))
 async def ask_wishlist_title(message: Message):
-    pending_gift_target.pop(message.from_id, None)
+    vk_id = message.from_id
+    pending_gift_target.pop(vk_id, None)
+    pending_wishlist_title.add(vk_id)
     await message.answer(
         "📝 Введи название для нового вишлиста (например: «День рождения» или «Новый год»):",
         keyboard=get_main_keyboard(),
@@ -190,6 +230,8 @@ async def ask_wishlist_title(message: Message):
 @bot.on.message(TextRule(["🎁 Добавить подарок", "добавить подарок"], ignore_case=True))
 async def ask_gift_details(message: Message, db_session):
     vk_id = message.from_id
+    pending_wishlist_title.discard(vk_id)
+
     service = WishlistService(db_session)
     wishlists = await service.get_own_wishlists(vk_id)
 
@@ -215,18 +257,20 @@ async def ask_gift_details(message: Message, db_session):
 
 @bot.on.message(TextRule(["🔙 Назад в меню", "назад в меню"], ignore_case=True))
 async def back_to_menu(message: Message):
-    pending_gift_target.pop(message.from_id, None)
+    _clear_user_states(message.from_id)
     await message.answer("Главное меню:", keyboard=get_main_keyboard())
 
 
 @bot.on.message()
 async def handle_text_input(message: Message, db_session):
+    vk_id = message.from_id
+    service = WishlistService(db_session)
+    if await _handle_deeplink_ref(message, service, db_session):
+        return
+
     text_input = (message.text or "").strip()
     if not text_input or text_input.lower() in IGNORED_TITLES:
         return
-
-    vk_id = message.from_id
-    service = WishlistService(db_session)
 
     # 1. Выбор существующего списка из клавиатуры "📂 <название>"
     if text_input.startswith("📂 "):
@@ -235,7 +279,7 @@ async def handle_text_input(message: Message, db_session):
         target_list = next((wl for wl in wishlists if wl.title == list_title), None)
 
         if target_list:
-            pending_gift_target.pop(vk_id, None)
+            _clear_user_states(vk_id)
             active_wishlist[vk_id] = (target_list.id, target_list.title)
             deeplink = await _get_deeplink(target_list.id)
             body = await _render_wishlist_message(
@@ -288,21 +332,29 @@ async def handle_text_input(message: Message, db_session):
             )
         return
 
-    # 3. Создание нового вишлиста по введённому названию
-    try:
-        created = await service.create_wishlist(owner_vk_id=vk_id, title=text_input)
-        await db_session.commit()
-        active_wishlist[vk_id] = (created.id, created.title)
-        await message.answer(
-            f"✅ Вишлист «{created.title}» успешно создан!",
-            keyboard=get_main_keyboard(),
-        )
-    except Exception as exc:
-        logging.error("Ошибка при создании вишлиста: %s", exc)
-        await message.answer(
-            "❌ Не удалось создать вишлист. Попробуй другое название.",
-            keyboard=get_main_keyboard(),
-        )
+    # 3. Создание нового вишлиста — только после нажатия «➕ Создать список»
+    if vk_id in pending_wishlist_title:
+        try:
+            created = await service.create_wishlist(owner_vk_id=vk_id, title=text_input[:128])
+            await db_session.commit()
+            pending_wishlist_title.discard(vk_id)
+            active_wishlist[vk_id] = (created.id, created.title)
+            await message.answer(
+                f"✅ Вишлист «{created.title}» успешно создан!",
+                keyboard=get_main_keyboard(),
+            )
+        except Exception as exc:
+            logging.error("Ошибка при создании вишлиста: %s", exc)
+            await message.answer(
+                "❌ Не удалось создать вишлист. Попробуй другое название.",
+                keyboard=get_main_keyboard(),
+            )
+        return
+
+    await message.answer(
+        "Используй кнопки меню ниже: «📋 Мои списки» или «➕ Создать список».",
+        keyboard=get_main_keyboard(),
+    )
 
 
 if __name__ == "__main__":
