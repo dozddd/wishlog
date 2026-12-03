@@ -9,11 +9,18 @@ from vkbottle.dispatch.rules.base import TextRule
 from bot.config import DATABASE_URL, TOKEN
 from bot.database.engine import create_engine_and_sessionmaker, init_models
 from bot.keyboards import (
+    get_confirm_keyboard,
+    get_guest_wishlist_keyboard,
     get_lists_keyboard,
     get_main_keyboard,
     get_wishlist_actions_keyboard,
 )
-from bot.services.wishlist_service import NotOwnerError, WishlistService
+from bot.services.wishlist_service import (
+    AlreadyBookedError,
+    CannotBookOwnItemError,
+    NotOwnerError,
+    WishlistService,
+)
 from bot.session import register_database_middleware
 
 logging.basicConfig(level=logging.INFO)
@@ -23,6 +30,13 @@ IGNORED_TITLES = {
     "📋 мои списки",
     "➕ создать список",
     "🎁 добавить подарок",
+    "🗑 удалить подарок",
+    "🧹 очистить список",
+    "❌ удалить список",
+    "🎟 забронировать подарок",
+    "🔓 снять бронь",
+    "⚠️ подтвердить очистку",
+    "⚠️ подтвердить удаление",
     "🔙 назад в меню",
     "назад в меню",
     "начать",
@@ -32,8 +46,18 @@ IGNORED_TITLES = {
 
 # Пользователи, ожидающие ввода названия нового вишлиста: vk_id
 pending_wishlist_title: set[int] = set()
-# Временное хранилище состояния добавления подарка: vk_id -> (wishlist_id, wishlist_title)
+# Состояние добавления подарка: vk_id -> (wishlist_id, wishlist_title)
 pending_gift_target: dict[int, tuple[int, str]] = {}
+# Состояние удаления подарка по номеру: vk_id -> (wishlist_id, list[item_id])
+pending_remove_item: dict[int, tuple[int, list[int]]] = {}
+# Состояние подтверждения очистки списка: vk_id -> wishlist_id
+pending_clear_wishlist: dict[int, int] = {}
+# Состояние подтверждения удаления списка: vk_id -> wishlist_id
+pending_delete_wishlist: dict[int, int] = {}
+# Состояние бронирования / снятия брони подарка: vk_id -> (wishlist_id, list[item_id])
+pending_book_item: dict[int, tuple[int, list[int]]] = {}
+pending_unbook_item: dict[int, tuple[int, list[int]]] = {}
+
 # Последний открытый список пользователя: vk_id -> (wishlist_id, wishlist_title)
 active_wishlist: dict[int, tuple[int, str]] = {}
 
@@ -46,14 +70,14 @@ register_database_middleware(bot, session_factory)
 def _clear_user_states(vk_id: int) -> None:
     pending_wishlist_title.discard(vk_id)
     pending_gift_target.pop(vk_id, None)
+    pending_remove_item.pop(vk_id, None)
+    pending_clear_wishlist.pop(vk_id, None)
+    pending_delete_wishlist.pop(vk_id, None)
+    pending_book_item.pop(vk_id, None)
+    pending_unbook_item.pop(vk_id, None)
 
 
 def _parse_gift_input(raw_text: str) -> tuple[str, float | None, str | None, str | None]:
-    """
-    Разбирает ввод подарка:
-    - 'Название'
-    - 'Название | цена | ссылка | описание' (любые доп. поля можно пропустить)
-    """
     parts = [part.strip() for part in raw_text.split("|")]
     title = parts[0][:128]
 
@@ -83,22 +107,34 @@ def _parse_gift_input(raw_text: str) -> tuple[str, float | None, str | None, str
     return title, price, url, description
 
 
+async def _is_wishlist_owner(service: WishlistService, wishlist_id: int, vk_id: int) -> bool:
+    result = await service.get_wishlist_for_viewer(wishlist_id, vk_id)
+    if result is None:
+        return False
+    wishlist, _ = result
+    owner_user = await service.users.get_by_vk_id(vk_id)
+    return owner_user is not None and wishlist.owner_id == owner_user.id
+
+
 async def _render_wishlist_message(
     service: WishlistService, wishlist_id: int, viewer_vk_id: int, deeplink: str | None = None
-) -> str:
+) -> tuple[str, bool, bool]:
+    """Возвращает (текст_сообщения, is_owner, has_items)."""
     result = await service.get_wishlist_for_viewer(wishlist_id, viewer_vk_id)
     if result is None:
-        return "❌ Вишлист не найден."
+        return "❌ Вишлист не найден.", False, False
 
     wishlist, views = result
-    lines = [f"🎁 Вишлист: {wishlist.title}"]
+    viewer_user = await service.users.get_by_vk_id(viewer_vk_id)
+    is_owner = viewer_user is not None and wishlist.owner_id == viewer_user.id
 
-    if deeplink:
+    lines = [f"🎁 Вишлист: {wishlist.title}"]
+    if deeplink and is_owner:
         lines.append(f"\n🔗 Ссылка для друзей:\n{deeplink}")
 
     lines.append("\n📋 Подарки в списке:")
     if not views:
-        lines.append("Пока пусто. Нажми «🎁 Добавить подарок», чтобы добавить первый!")
+        lines.append("Пока пусто.")
     else:
         for idx, v in enumerate(views, start=1):
             item = v.item
@@ -120,7 +156,7 @@ async def _render_wishlist_message(
                 )
             lines.append(f"{idx}. {item.title}{meta}{booking_note}")
 
-    return "\n".join(lines)
+    return "\n".join(lines), is_owner, bool(views)
 
 
 async def _get_deeplink(wishlist_id: int) -> str:
@@ -135,8 +171,36 @@ async def _get_deeplink(wishlist_id: int) -> str:
     return f"https://vk.me/{group_domain}?ref=list_{wishlist_id}"
 
 
+async def _open_wishlist_for_user(
+    message: Message,
+    service: WishlistService,
+    vk_id: int,
+    wishlist_id: int,
+    with_deeplink: bool = False,
+) -> None:
+    deeplink = await _get_deeplink(wishlist_id) if with_deeplink else None
+    body, is_owner, has_items = await _render_wishlist_message(
+        service, wishlist_id, vk_id, deeplink=deeplink
+    )
+    if body == "❌ Вишлист не найден.":
+        await message.answer(body, keyboard=get_main_keyboard())
+        return
+
+    result = await service.get_wishlist_for_viewer(wishlist_id, vk_id)
+    if result:
+        wishlist, _ = result
+        active_wishlist[vk_id] = (wishlist.id, wishlist.title)
+
+    if is_owner:
+        wishlists = await service.get_own_wishlists(vk_id)
+        kb = get_wishlist_actions_keyboard(wishlists, has_items=has_items)
+    else:
+        kb = get_guest_wishlist_keyboard(has_items=has_items)
+
+    await message.answer(body, keyboard=kb)
+
+
 async def _handle_deeplink_ref(message: Message, service: WishlistService, db_session) -> bool:
-    """Проверяет message.ref вида 'list_<id>' и открывает нужный вишлист."""
     ref = (getattr(message, "ref", None) or "").strip()
     if not ref.startswith("list_"):
         return False
@@ -158,8 +222,7 @@ async def _handle_deeplink_ref(message: Message, service: WishlistService, db_se
     await service.register_user(vk_id=vk_id, username=username, full_name=full_name)
     await db_session.commit()
 
-    body = await _render_wishlist_message(service, wishlist_id, vk_id)
-    await message.answer(body, keyboard=get_main_keyboard())
+    await _open_wishlist_for_user(message, service, vk_id, wishlist_id, with_deeplink=False)
     return True
 
 
@@ -219,7 +282,7 @@ async def show_my_lists(message: Message, db_session):
 @bot.on.message(TextRule(["➕ Создать список", "создать список"], ignore_case=True))
 async def ask_wishlist_title(message: Message):
     vk_id = message.from_id
-    pending_gift_target.pop(vk_id, None)
+    _clear_user_states(vk_id)
     pending_wishlist_title.add(vk_id)
     await message.answer(
         "📝 Введи название для нового вишлиста (например: «День рождения» или «Новый год»):",
@@ -230,7 +293,7 @@ async def ask_wishlist_title(message: Message):
 @bot.on.message(TextRule(["🎁 Добавить подарок", "добавить подарок"], ignore_case=True))
 async def ask_gift_details(message: Message, db_session):
     vk_id = message.from_id
-    pending_wishlist_title.discard(vk_id)
+    _clear_user_states(vk_id)
 
     service = WishlistService(db_session)
     wishlists = await service.get_own_wishlists(vk_id)
@@ -252,6 +315,166 @@ async def ask_gift_details(message: Message, db_session):
         "Напиши название подарка (или через «|»: Название | цена | ссылка | описание).\n"
         "Например: Книга «Чистый код» | 1200",
         keyboard=get_wishlist_actions_keyboard(wishlists),
+    )
+
+
+@bot.on.message(TextRule(["🗑 Удалить подарок", "удалить подарок"], ignore_case=True))
+async def ask_remove_item(message: Message, db_session):
+    vk_id = message.from_id
+    _clear_user_states(vk_id)
+
+    service = WishlistService(db_session)
+    target = active_wishlist.get(vk_id)
+    if not target:
+        await message.answer("Сначала открой вишлист.", keyboard=get_main_keyboard())
+        return
+
+    wishlist_id, wishlist_title = target
+    if not await _is_wishlist_owner(service, wishlist_id, vk_id):
+        await message.answer("❌ Удалять подарки может только владелец списка.")
+        return
+
+    viewed = await service.get_wishlist_for_viewer(wishlist_id, vk_id)
+    if not viewed or not viewed[1]:
+        await message.answer("В этом списке пока нет подарков.")
+        return
+
+    item_ids = [v.item.id for v in viewed[1]]
+    pending_remove_item[vk_id] = (wishlist_id, item_ids)
+    await message.answer(
+        f"🗑 Напиши номер подарка из списка «{wishlist_title}», который нужно удалить (от 1 до {len(item_ids)}):"
+    )
+
+
+@bot.on.message(TextRule(["🧹 Очистить список", "очистить список"], ignore_case=True))
+async def ask_clear_wishlist(message: Message, db_session):
+    vk_id = message.from_id
+    _clear_user_states(vk_id)
+
+    service = WishlistService(db_session)
+    target = active_wishlist.get(vk_id)
+    if not target:
+        await message.answer("Сначала открой вишлист.", keyboard=get_main_keyboard())
+        return
+
+    wishlist_id, wishlist_title = target
+    if not await _is_wishlist_owner(service, wishlist_id, vk_id):
+        await message.answer("❌ Очищать список может только владелец.")
+        return
+
+    pending_clear_wishlist[vk_id] = wishlist_id
+    await message.answer(
+        f"🧹 Удалить все подарки из вишлиста «{wishlist_title}»?",
+        keyboard=get_confirm_keyboard("⚠️ Подтвердить очистку"),
+    )
+
+
+@bot.on.message(TextRule(["⚠️ Подтвердить очистку", "подтвердить очистку"], ignore_case=True))
+async def confirm_clear_wishlist(message: Message, db_session):
+    vk_id = message.from_id
+    wishlist_id = pending_clear_wishlist.pop(vk_id, None)
+    if wishlist_id is None:
+        await message.answer("Нет активного запроса на очистку.", keyboard=get_main_keyboard())
+        return
+
+    service = WishlistService(db_session)
+    try:
+        removed_count = await service.clear_wishlist(wishlist_id, vk_id)
+        await db_session.commit()
+        await message.answer(f"🧹 Список очищен (удалено подарков: {removed_count}).")
+        await _open_wishlist_for_user(message, service, vk_id, wishlist_id, with_deeplink=True)
+    except NotOwnerError:
+        await message.answer("❌ Нет прав на очистку этого списка.", keyboard=get_main_keyboard())
+
+
+@bot.on.message(TextRule(["❌ Удалить список", "удалить список"], ignore_case=True))
+async def ask_delete_wishlist(message: Message, db_session):
+    vk_id = message.from_id
+    _clear_user_states(vk_id)
+
+    service = WishlistService(db_session)
+    target = active_wishlist.get(vk_id)
+    if not target:
+        await message.answer("Сначала открой вишлист.", keyboard=get_main_keyboard())
+        return
+
+    wishlist_id, wishlist_title = target
+    if not await _is_wishlist_owner(service, wishlist_id, vk_id):
+        await message.answer("❌ Удалять список может только владелец.")
+        return
+
+    pending_delete_wishlist[vk_id] = wishlist_id
+    await message.answer(
+        f"❌ Точно удалить вишлист «{wishlist_title}» вместе со всеми подарками?",
+        keyboard=get_confirm_keyboard("⚠️ Подтвердить удаление"),
+    )
+
+
+@bot.on.message(TextRule(["⚠️ Подтвердить удаление", "подтвердить удаление"], ignore_case=True))
+async def confirm_delete_wishlist(message: Message, db_session):
+    vk_id = message.from_id
+    wishlist_id = pending_delete_wishlist.pop(vk_id, None)
+    if wishlist_id is None:
+        await message.answer("Нет активного запроса на удаление списка.", keyboard=get_main_keyboard())
+        return
+
+    service = WishlistService(db_session)
+    try:
+        title = active_wishlist.get(vk_id, (wishlist_id, "Список"))[1]
+        await service.delete_wishlist(wishlist_id, vk_id)
+        await db_session.commit()
+        if active_wishlist.get(vk_id, (None,))[0] == wishlist_id:
+            active_wishlist.pop(vk_id, None)
+        await message.answer(f"🗑 Вишлист «{title}» удалён.", keyboard=get_main_keyboard())
+    except NotOwnerError:
+        await message.answer("❌ Нет прав на удаление этого списка.", keyboard=get_main_keyboard())
+
+
+@bot.on.message(TextRule(["🎟 Забронировать подарок", "забронировать подарок"], ignore_case=True))
+async def ask_book_item(message: Message, db_session):
+    vk_id = message.from_id
+    _clear_user_states(vk_id)
+
+    target = active_wishlist.get(vk_id)
+    if not target:
+        await message.answer("Сначала перейди по ссылке на вишлист друга.", keyboard=get_main_keyboard())
+        return
+
+    wishlist_id, wishlist_title = target
+    service = WishlistService(db_session)
+    viewed = await service.get_wishlist_for_viewer(wishlist_id, vk_id)
+    if not viewed or not viewed[1]:
+        await message.answer("В этом списке пока нет подарков.")
+        return
+
+    item_ids = [v.item.id for v in viewed[1]]
+    pending_book_item[vk_id] = (wishlist_id, item_ids)
+    await message.answer(
+        f"🎟 Напиши номер подарка из списка «{wishlist_title}», который хочешь забронировать (от 1 до {len(item_ids)}):"
+    )
+
+
+@bot.on.message(TextRule(["🔓 Снять бронь", "снять бронь"], ignore_case=True))
+async def ask_unbook_item(message: Message, db_session):
+    vk_id = message.from_id
+    _clear_user_states(vk_id)
+
+    target = active_wishlist.get(vk_id)
+    if not target:
+        await message.answer("Сначала перейди по ссылке на вишлист друга.", keyboard=get_main_keyboard())
+        return
+
+    wishlist_id, wishlist_title = target
+    service = WishlistService(db_session)
+    viewed = await service.get_wishlist_for_viewer(wishlist_id, vk_id)
+    if not viewed or not viewed[1]:
+        await message.answer("В этом списке пока нет подарков.")
+        return
+
+    item_ids = [v.item.id for v in viewed[1]]
+    pending_unbook_item[vk_id] = (wishlist_id, item_ids)
+    await message.answer(
+        f"🔓 Напиши номер подарка из списка «{wishlist_title}», с которого нужно снять твою бронь (от 1 до {len(item_ids)}):"
     )
 
 
@@ -280,18 +503,76 @@ async def handle_text_input(message: Message, db_session):
 
         if target_list:
             _clear_user_states(vk_id)
-            active_wishlist[vk_id] = (target_list.id, target_list.title)
-            deeplink = await _get_deeplink(target_list.id)
-            body = await _render_wishlist_message(
-                service, target_list.id, vk_id, deeplink=deeplink
-            )
-            await message.answer(
-                body,
-                keyboard=get_wishlist_actions_keyboard(wishlists),
+            await _open_wishlist_for_user(
+                message, service, vk_id, target_list.id, with_deeplink=True
             )
             return
 
-    # 2. Пользователь находится в режиме добавления подарка в выбранный список
+    # 2. Удаление подарка по номеру
+    if vk_id in pending_remove_item:
+        wishlist_id, item_ids = pending_remove_item[vk_id]
+        if not text_input.isdigit() or not (1 <= int(text_input) <= len(item_ids)):
+            await message.answer(f"❌ Введи корректный номер от 1 до {len(item_ids)}.")
+            return
+
+        item_id = item_ids[int(text_input) - 1]
+        try:
+            await service.remove_item(item_id, vk_id)
+            await db_session.commit()
+            pending_remove_item.pop(vk_id, None)
+            await message.answer("🗑 Подарок удалён.")
+            await _open_wishlist_for_user(message, service, vk_id, wishlist_id, with_deeplink=True)
+        except NotOwnerError:
+            pending_remove_item.pop(vk_id, None)
+            await message.answer("❌ Нет прав на удаление подарка.", keyboard=get_main_keyboard())
+        return
+
+    # 3. Бронирование подарка по номеру
+    if vk_id in pending_book_item:
+        wishlist_id, item_ids = pending_book_item[vk_id]
+        if not text_input.isdigit() or not (1 <= int(text_input) <= len(item_ids)):
+            await message.answer(f"❌ Введи корректный номер от 1 до {len(item_ids)}.")
+            return
+
+        item_id = item_ids[int(text_input) - 1]
+        try:
+            booked_item = await service.book_item(item_id, vk_id)
+            await db_session.commit()
+            pending_book_item.pop(vk_id, None)
+            await message.answer(f"🎟 Подарок «{booked_item.title}» забронирован!")
+            await _open_wishlist_for_user(message, service, vk_id, wishlist_id, with_deeplink=False)
+        except CannotBookOwnItemError:
+            pending_book_item.pop(vk_id, None)
+            await message.answer("❌ Нельзя забронировать подарок из собственного списка.")
+        except AlreadyBookedError:
+            await message.answer("❌ Этот подарок уже забронирован кем-то другим. Выбери другой номер.")
+        except ValueError as exc:
+            pending_book_item.pop(vk_id, None)
+            await message.answer(f"❌ {exc}")
+        return
+
+    # 4. Снятие брони подарка по номеру
+    if vk_id in pending_unbook_item:
+        wishlist_id, item_ids = pending_unbook_item[vk_id]
+        if not text_input.isdigit() or not (1 <= int(text_input) <= len(item_ids)):
+            await message.answer(f"❌ Введи корректный номер от 1 до {len(item_ids)}.")
+            return
+
+        item_id = item_ids[int(text_input) - 1]
+        try:
+            unbooked_item = await service.unbook_item(item_id, vk_id)
+            await db_session.commit()
+            pending_unbook_item.pop(vk_id, None)
+            await message.answer(f"🔓 Бронь с подарка «{unbooked_item.title}» снята.")
+            await _open_wishlist_for_user(message, service, vk_id, wishlist_id, with_deeplink=False)
+        except NotOwnerError:
+            await message.answer("❌ Снять бронь можно только со своего бронирования.")
+        except ValueError as exc:
+            pending_unbook_item.pop(vk_id, None)
+            await message.answer(f"❌ {exc}")
+        return
+
+    # 5. Добавление подарка в выбранный список
     if vk_id in pending_gift_target:
         wishlist_id, wishlist_title = pending_gift_target[vk_id]
         title, price, url, description = _parse_gift_input(text_input)
@@ -311,14 +592,8 @@ async def handle_text_input(message: Message, db_session):
             )
             await db_session.commit()
             pending_gift_target.pop(vk_id, None)
-            active_wishlist[vk_id] = (wishlist_id, wishlist_title)
-
-            wishlists = await service.get_own_wishlists(vk_id)
-            body = await _render_wishlist_message(service, wishlist_id, vk_id)
-            await message.answer(
-                f"✅ Подарок «{title}» добавлен в «{wishlist_title}»!\n\n{body}",
-                keyboard=get_wishlist_actions_keyboard(wishlists),
-            )
+            await message.answer(f"✅ Подарок «{title}» добавлен в «{wishlist_title}»!")
+            await _open_wishlist_for_user(message, service, vk_id, wishlist_id, with_deeplink=True)
         except NotOwnerError:
             pending_gift_target.pop(vk_id, None)
             await message.answer(
@@ -332,7 +607,7 @@ async def handle_text_input(message: Message, db_session):
             )
         return
 
-    # 3. Создание нового вишлиста — только после нажатия «➕ Создать список»
+    # 6. Создание нового вишлиста — только после нажатия «➕ Создать список»
     if vk_id in pending_wishlist_title:
         try:
             created = await service.create_wishlist(owner_vk_id=vk_id, title=text_input[:128])

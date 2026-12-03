@@ -73,6 +73,20 @@ class WishlistService:
             raise NotOwnerError()
         await self.wishlists.delete(wishlist)
 
+    async def clear_wishlist(self, wishlist_id: int, requester_vk_id: int) -> int:
+        """Удаляет все подарки из списка. Возвращает количество удалённых подарков."""
+        wishlist = await self.wishlists.get_by_id(wishlist_id)
+        if wishlist is None:
+            return 0
+        requester = await self.users.get_by_vk_id(requester_vk_id)
+        if requester is None or wishlist.owner_id != requester.id:
+            raise NotOwnerError()
+
+        count = len(wishlist.items)
+        for item in list(wishlist.items):
+            await self.items.delete(item)
+        return count
+
     # ---------- подарки ----------
 
     async def add_item(
@@ -131,7 +145,7 @@ class WishlistService:
     # ---------- просмотр с учётом видимости брони ----------
 
     async def get_wishlist_for_viewer(
-            self, wishlist_id: int, viewer_vk_id: int
+        self, wishlist_id: int, viewer_vk_id: int
     ) -> tuple[WishList, list[ItemView]] | None:
         """
         Возвращает список и подарки в виде ItemView, где статус брони
