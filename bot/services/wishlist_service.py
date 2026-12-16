@@ -97,7 +97,6 @@ class WishlistService:
         description: str | None,
         url: str | None,
         price: float | None,
-        priority: int = 0,
     ) -> Item:
         wishlist = await self.wishlists.get_by_id(wishlist_id)
         if wishlist is None:
@@ -105,7 +104,7 @@ class WishlistService:
         requester = await self.users.get_by_vk_id(requester_vk_id)
         if requester is None or wishlist.owner_id != requester.id:
             raise NotOwnerError()
-        return await self.items.create(wishlist_id, title, description, url, price, priority)
+        return await self.items.create(wishlist_id, title, description, url, price)
 
     async def remove_item(self, item_id: int, requester_vk_id: int) -> None:
         item = await self.items.get_by_id(item_id)

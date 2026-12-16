@@ -23,7 +23,6 @@ erDiagram
     text description
     varchar url
     numeric price
-    int priority
     boolean is_booked
     int booked_by_id FK
     timestamp created_at
