@@ -15,7 +15,6 @@ class ItemRepository:
         description: str | None = None,
         url: str | None = None,
         price: float | None = None,
-        priority: int = 0,
     ) -> Item:
         item = Item(
             wishlist_id=wishlist_id,
@@ -23,7 +22,6 @@ class ItemRepository:
             description=description,
             url=url,
             price=price,
-            priority=priority,
         )
         self.session.add(item)
         await self.session.flush()

@@ -42,7 +42,7 @@ class WishList(Base):
 
     owner: Mapped["User"] = relationship(back_populates="wishlists")
     items: Mapped[list["Item"]] = relationship(
-        back_populates="wishlist", cascade="all, delete-orphan", order_by="Item.priority.desc()"
+        back_populates="wishlist", cascade="all, delete-orphan"
     )
 
     def __repr__(self) -> str:
@@ -60,7 +60,6 @@ class Item(Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     price: Mapped[float | None] = mapped_column(Numeric(10, 2), nullable=True)
-    priority: Mapped[int] = mapped_column(default=0)  # 0 - обычный, 1 - желанный, 2 - мечта
 
     # Бронирование. ВАЖНО: владелец списка никогда не должен видеть эти поля -
     # это скрывается на уровне сервисного слоя (см. services/wishlist_service.py),
