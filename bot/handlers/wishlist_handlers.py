@@ -1,5 +1,7 @@
 # bot/handlers/wishlist_handlers.py
 
+import hashlib
+import hmac
 import logging
 import re
 
@@ -14,7 +16,6 @@ from bot.keyboards import (
     get_main_keyboard,
     get_wishlist_actions_keyboard,
 )
-
 from bot.services.wishlist_service import (
     AlreadyBookedError,
     CannotBookOwnItemError,
@@ -25,6 +26,8 @@ from bot.services.wishlist_service import (
 logging.basicConfig(level=logging.INFO)
 
 GROUP_ID = 242990571
+# При желании можно вынести в bot/config.py
+SHARE_SECRET = "wishlog-secret-key-change-me-984375"
 
 IGNORED_TITLES = {
     "📋 мои списки",
@@ -52,6 +55,28 @@ pending_delete_wishlist: dict[int, int] = {}
 pending_book_item: dict[int, tuple[int, list[int]]] = {}
 pending_unbook_item: dict[int, tuple[int, list[int]]] = {}
 active_wishlist: dict[int, tuple[int, str]] = {}
+
+
+def _make_share_token(wishlist_id: int) -> str:
+    digest = hmac.new(
+        SHARE_SECRET.encode("utf-8"),
+        f"wishlist:{wishlist_id}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"wl_{wishlist_id}_{digest[:12]}"
+
+
+def _parse_share_token(ref: str) -> int | None:
+    if not ref.startswith("wl_"):
+        return None
+    parts = ref.split("_")
+    if len(parts) != 3 or not parts[1].isdigit():
+        return None
+    wishlist_id = int(parts[1])
+    expected = _make_share_token(wishlist_id)
+    if not hmac.compare_digest(ref, expected):
+        return None
+    return wishlist_id
 
 
 def _clear_user_states(vk_id: int) -> None:
@@ -218,10 +243,8 @@ async def _get_deeplink(
             exc,
         )
 
-    return (
-        f"https://vk.me/{group_domain}"
-        f"?ref=list_{wishlist_id}"
-    )
+    token = _make_share_token(wishlist_id)
+    return f"https://vk.me/{group_domain}?ref={token}"
 
 
 async def _open_wishlist_for_user(
@@ -287,16 +310,17 @@ async def _handle_deeplink_ref(
 ) -> bool:
 
     ref = (getattr(message, "ref", None) or "").strip()
-
-    if not ref.startswith("list_"):
+    if not ref:
         return False
 
-    raw_id = ref.removeprefix("list_")
+    wishlist_id = _parse_share_token(ref)
+    if wishlist_id is None:
+        await message.answer(
+            "❌ Недействительная или устаревшая ссылка на вишлист.",
+            keyboard=get_main_keyboard(),
+        )
+        return True
 
-    if not raw_id.isdigit():
-        return False
-
-    wishlist_id = int(raw_id)
     vk_id = message.from_id
 
     user_info = await message.get_user()
